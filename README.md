@@ -66,12 +66,20 @@ curl -s localhost:8080/query -H 'Content-Type: application/json' \
 **Without an API key**, run the full stack against the simulated LLM. Set these two lines in `.env`:
 `LLM_PROVIDER=mock` and `LLM_BASE_URL=http://mock-llm:8000/v1`.
 
-**Public "live URL" for Grafana** (Cloudflare quick tunnel, no account needed). Set a strong
-`GRAFANA_ADMIN_PASSWORD`, or `GRAFANA_ANONYMOUS=true` for read-only viewing, then:
+**Public "live URL" for Grafana** (Cloudflare quick tunnel, no account needed). In `.env`, set a
+strong `GRAFANA_ADMIN_PASSWORD` and `GRAFANA_ANONYMOUS=true` (visitors can view every dashboard,
+including the Loki logs dashboard, but cannot edit anything), then:
 ```bash
+docker compose up -d --no-build grafana                  # apply the .env settings
 docker compose --profile tunnel up -d tunnel
-docker compose logs tunnel | grep trycloudflare.com      # prints https://<random>.trycloudflare.com
+docker compose --profile tunnel logs tunnel | grep -o 'https://[a-z0-9-]*\.trycloudflare\.com'
 ```
+* The URL works while this machine and the stack are running, and **changes whenever the tunnel
+  restarts**. Re-run the last command for the current one; a named tunnel on a Cloudflare
+  account gives a fixed hostname.
+* Grafana only reads `GRAFANA_ADMIN_PASSWORD` when its database is first created. To change it
+  later: `docker compose exec grafana grafana cli admin reset-admin-password '<new password>'`.
+* Stop publishing with `docker compose --profile tunnel stop tunnel`.
 
 ---
 
