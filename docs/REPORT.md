@@ -421,6 +421,10 @@ generation are scaled together. Graphs: `loadtest/results/mock/scaling.png`, `re
 | 4 | 50 | 20.89 | 1355 | 2700 | 3400 | 0.0% | 90.0 | 57.2 | 68.3 | 32.9 |
 | 4 | 100 | 26.84 | 2474 | 5700 | 8000 | 0.0% | 112.1 | 75.9 | 82.1 | 34.6 |
 
+![Throughput, latency and error rate vs users for 1, 2 and 4 replicas](../loadtest/results/mock/scaling.png)
+
+![CPU and memory per tier at peak load for 1, 2 and 4 replicas](../loadtest/results/mock/resources.png)
+
 * **Scaling.** At 100 users throughput rises 24 → 26 → 27 req/s from 1 to 4 replicas, while the
   error rate falls 45% → 0% → 0% and P95 falls 8.7 → 6.5 → 5.7 s. At 50 users, 4 replicas cut
   mean latency from 2.4 s to 1.4 s (+46% throughput).
