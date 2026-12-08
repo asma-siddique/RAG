@@ -1,2 +1,2 @@
-Method,Name,Error,Occurrences
-POST,/query,CatchResponseError('HTTP 503'),665
+Method,Name,Error,Occurrences
+POST,/query,CatchResponseError('HTTP 503'),665

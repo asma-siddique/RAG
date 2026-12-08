@@ -45,6 +45,13 @@ groups:
         annotations:
           summary: "LLM API calls are failing (or circuit breaker open)"
 
+      - alert: LLMQuotaExhausted
+        expr: sum(increase(rag_llm_requests_total{outcome="quota_exhausted"}[10m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "LLM provider quota exhausted (daily limit): answers fail fast until the window resets"
+          description: "Generation got a quota 429 and opened its circuit breaker for the provider's Retry-After. Switch LLM_MODEL/provider or wait."
+
       - alert: HighLLMRateLimiting
         expr: sum(rate(rag_llm_retries_total{reason="rate_limited"}[5m])) > 0.2
         for: 2m

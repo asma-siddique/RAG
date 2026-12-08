@@ -45,6 +45,8 @@ PRICE_IN = env_float("LLM_PRICE_INPUT_PER_M", 0.10)    # USD per 1M input tokens
 PRICE_OUT = env_float("LLM_PRICE_OUTPUT_PER_M", 0.50)  # USD per 1M output tokens
 CB_THRESHOLD = env_int("CIRCUIT_BREAKER_THRESHOLD", 5)
 CB_COOLDOWN = env_float("CIRCUIT_BREAKER_COOLDOWN", 20.0)
+LLM_MAX_RETRY_WAIT = env_float("LLM_MAX_RETRY_WAIT", 20.0)     # longer Retry-After => do not retry in-request
+QUOTA_COOLDOWN = env_float("LLM_QUOTA_COOLDOWN", 300.0)        # breaker open time when a quota 429 has no Retry-After
 ABSTAIN_TOKEN = "INSUFFICIENT_CONTEXT"
 ABSTAIN_MESSAGE = ("I could not find enough information in the indexed insurance policy documents "
                    "to answer this question reliably.")
@@ -107,6 +109,23 @@ class _Breaker:
             self.open_until = time.monotonic() + CB_COOLDOWN
             CB_OPEN.set(1)
             log.error("circuit breaker opened", extra={"cooldown_s": CB_COOLDOWN, "failures": self.failures})
+
+    def trip(self, seconds: float) -> None:
+        """Open immediately for a provider-stated period (e.g. daily quota exhausted)."""
+        self.open_until = time.monotonic() + seconds
+        CB_OPEN.set(1)
+        log.error("circuit breaker opened: provider quota exhausted", extra={"cooldown_s": round(seconds, 1)})
+
+    def remaining(self) -> int:
+        return max(1, int(self.open_until - time.monotonic()))
+
+
+class QuotaExhausted(Exception):
+    """429 that retrying within this request cannot fix (daily quota, or a wait beyond the retry budget)."""
+
+    def __init__(self, wait_s: float, detail: str) -> None:
+        super().__init__(detail)
+        self.wait_s = wait_s
 
 
 state: dict = {}
@@ -177,6 +196,19 @@ def build_messages(question: str, contexts: list[Context]) -> list[dict]:
     return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
+def _quota_wait(resp: httpx.Response) -> float | None:
+    """Seconds until a 429 can succeed, if that is longer than this request can wait."""
+    try:
+        wait = float(resp.headers.get("retry-after") or 0)
+    except ValueError:
+        wait = 0.0
+    body = resp.text[:500].lower()
+    daily = "per day" in body or "(tpd)" in body or "(rpd)" in body
+    if daily or wait > LLM_MAX_RETRY_WAIT:
+        return min(wait if wait > 0 else QUOTA_COOLDOWN, 3600.0)
+    return None
+
+
 def _retry_after(resp: httpx.Response, attempt: int) -> float:
     header = resp.headers.get("retry-after")
     try:
@@ -200,6 +232,9 @@ async def call_llm(messages: list[dict], model: str, max_tokens: int) -> tuple[d
             if resp.status_code == 200:
                 return resp.json(), attempt + 1
             last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code == 429 and (wait := _quota_wait(resp)) is not None:
+                LLM_CALLS.labels(model, "quota_exhausted").inc()
+                raise QuotaExhausted(wait, last_err)
             if resp.status_code in (429, 500, 502, 503, 504):
                 reason = "rate_limited" if resp.status_code == 429 else "server_error"
                 delay = _retry_after(resp, attempt)
@@ -224,7 +259,7 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
     breaker: _Breaker = state["breaker"]
     if not breaker.allow():
         REJECTED.labels("circuit_open").inc()
-        raise HTTPException(503, "LLM API temporarily unavailable (circuit open)", headers={"Retry-After": str(int(CB_COOLDOWN))})
+        raise HTTPException(503, "LLM API temporarily unavailable (circuit open)", headers={"Retry-After": str(breaker.remaining())})
 
     messages = build_messages(req.question, req.contexts)
     t_wait = time.perf_counter()
@@ -241,6 +276,13 @@ async def generate(req: GenerateRequest) -> GenerateResponse:
         breaker.success()
     except HTTPException:
         raise
+    except QuotaExhausted as exc:
+        # Retrying cannot help until the provider's window resets: fail this request fast and
+        # stop sending until then, instead of holding every request for the full retry budget.
+        breaker.trip(exc.wait_s)
+        log.error("LLM quota exhausted", extra={"error": str(exc)[:300], "model": model, "wait_s": exc.wait_s})
+        raise HTTPException(503, "LLM provider quota exhausted, retry later",
+                            headers={"Retry-After": str(int(exc.wait_s))}) from exc
     except Exception as exc:
         breaker.failure()
         log.error("LLM API failure", extra={"error": str(exc)[:300], "model": model})

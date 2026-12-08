@@ -13,7 +13,7 @@ evaluation.
 |---|---|
 | Vector database | **Qdrant 1.14**, 3-node cluster, 3 shards × replication factor 2, persistent volumes |
 | Embedding model | **BAAI/bge-small-en-v1.5** (open source, ONNX via fastembed), 384-dim; BM25 sparse vectors for hybrid search; MiniLM cross-encoder reranker |
-| LLM inference | **Groq** (OpenAI-compatible) `openai/gpt-oss-20b`; any OpenAI-compatible endpoint works; simulated LLM for infrastructure tests |
+| LLM inference | **Groq** (OpenAI-compatible) `qwen/qwen3.8-27b`; any OpenAI-compatible endpoint works; simulated LLM for infrastructure tests |
 | REST API | **FastAPI** (OpenAPI docs at `/docs`) |
 | Containers / orchestration | **Docker Compose**: one image per service, `--scale` per tier |
 | API gateway / load balancing | **nginx 1.28**: per-request round-robin, live DNS re-resolution, failover |
@@ -24,6 +24,17 @@ evaluation.
 | Caching (bonus) | **Redis**: embedding, retrieval and answer caches |
 | Message queue (bonus) | **Redis Streams** consumer group feeding the ingestion workers, with a dead-letter queue |
 | Other bonus items | hybrid dense+sparse search with RRF, cross-encoder reranking, document versioning and incremental indexing, CI with an evaluation regression gate |
+
+**Results at a glance** (details and analysis in the [technical report](docs/REPORT.md)):
+
+| | |
+|---|---|
+| Answer quality, real LLM | faithfulness 0.87 · answer correctness 0.77 · context recall 0.76 |
+| Retrieval | right document in top 5 for 97% of answerable questions, right page for 86% |
+| Abstention | 5/5 off-topic refused before the LLM; 4/5 unanswerable refused; 8% false abstentions |
+| Latency / cost | mean 1.25 s, P95 2.42 s · ≈ $0.0027 per query |
+| Scaling (simulated LLM, 100 users) | 1 → 4 replicas: errors 45% → 0%, P95 8.7 → 5.7 s |
+| Fault tests | 9/9 pass (`reports/fault_tests.md`) |
 
 ---
 
@@ -170,7 +181,7 @@ Response (abridged):
   "contexts": ["[Home Insurance Policy | …] …"], "top_score": 0.83,
   "timings_ms": {"retrieval_embed": 14.2, "retrieval_qdrant": 6.8, "retrieval": 28.1, "llm": 612.0, "total": 655.3},
   "usage": {"prompt_tokens": 2310, "completion_tokens": 141, "total_tokens": 2451},
-  "cost_usd": 0.000127, "model": "openai/gpt-oss-20b", "cached": false }
+  "cost_usd": 0.000127, "model": "qwen/qwen3.8-27b", "cached": false }
 ```
 Errors: `422` invalid input. `503` with `Retry-After` means backpressure, or that the vector
 store or LLM is unavailable.
@@ -262,6 +273,7 @@ API webhook, which logs them into Loki.
 | `ServiceDown` | any scraped replica `up == 0` for 1 min |
 | `ServiceUnavailable` | a whole tier has no healthy replica |
 | `LLMAPIFailures` | failing LLM calls, or the circuit breaker is open |
+| `LLMQuotaExhausted` | provider daily quota hit; generation fails fast until the window resets |
 | `HighLLMRateLimiting` | sustained 429 retries from the provider |
 | `IngestionFailures` / `IngestionBacklog` | failed documents / queue > 20 for 10 min |
 | `QdrantReplicaDegraded` | dead or partial shard replicas |
@@ -291,6 +303,20 @@ caching disabled, and computes the following:
 Results go to `evaluation/results/<config>/` (`per_question.jsonl`, `summary.json`), and
 `evaluation/results/comparison.md` / `.png` compare the configurations.
 
+**On a free-tier LLM** (200K tokens/day per model, see §7) the full study does not fit in one
+day, so the run is split into a paced generation phase and a judging phase that can resume:
+```bash
+# answers only, paced to the generator's tokens/minute; saved to results/<config>/responses.json
+docker compose --profile eval run -d evaluator sh run_all_judged.sh
+# judge the saved answers as they appear (separate model, separate quota); waits out quota windows
+docker compose --profile eval run -d evaluator python judge_pending.py B_baseline I_hybrid_judged A_c256_judged G_k10_judged
+# at any time: summaries from the verdicts judged so far, without any API call
+docker compose --profile eval run --rm evaluator python run_eval.py --config B_baseline --judge-only --cache-only
+docker compose --profile eval run --rm evaluator python subset_compare.py B_baseline I_hybrid_judged A_c256_judged G_k10_judged
+```
+`evaluation/baseline.json` is the real-LLM baseline that the CI regression gate
+(`check_regression.py`) compares new runs against.
+
 ---
 
 ## 7. Load testing
@@ -315,21 +341,27 @@ Measured from the `x-ratelimit-*` response headers of this account (December 202
 generation service also exports them continuously as `rag_llm_ratelimit` (Grafana: *LLM provider
 quota*).
 
-| Model | Role | Requests / day | Tokens / minute | Notes |
-|---|---|---|---|---|
-| `openai/gpt-oss-20b` | answer generation | 1,000 | 8,000 | `reasoning_effort=low`; ~2.6K prompt tokens per query at k=5 |
-| `openai/gpt-oss-120b` | evaluation judge | 1,000 | 8,000 | separate quota from the generator |
+| Model | Role | Requests / day | Tokens / minute | Tokens / day | Notes |
+|---|---|---|---|---|---|
+| `qwen/qwen3.8-27b` | answer generation (default) | 1,000 | 8,000 | 200,000 | no hidden reasoning tokens; ~2.7K tokens per query at k=5 |
+| `openai/gpt-oss-20b` | answer generation (first choice, replaced) | 1,000 | 8,000 | 200,000 | `reasoning_effort=low`; reasoning tokens count toward the quota |
+| `openai/gpt-oss-120b` | evaluation judge | 1,000 | 8,000 | 200,000 | separate quota from the generator |
 
-Groq's documentation also lists a daily token cap (~200K tokens/day) for these models. What this
-means in practice:
+The daily cap is the binding one: **~200K tokens ≈ 70 real queries per model per day.** On
+2026-12-08 the evaluation exhausted `gpt-oss-20b`'s daily quota part-way through the baseline run
+(`429 … tokens per day (TPD): Limit 200000, Used 199286`). The generator was switched to
+`qwen/qwen3.8-27b` (one line in `.env`), which also spends fewer tokens per answer because it has no
+hidden reasoning. What this means in practice:
 
 * **~3 real queries per minute** per model (8K TPM ÷ ~2.7K tokens per query), whatever the
   number of replicas. Scaling the generation tier cannot raise this; only a paid tier or more
-  providers can. Real-LLM load tests therefore use 1–5 users, and infrastructure scaling is
-  measured with the simulated LLM.
-* The system handles the limit instead of failing: generation honours `Retry-After` on 429
-  (bounded retries), the circuit breaker opens on sustained failure, `HighLLMRateLimiting`
-  alerts, and the API returns `503 + Retry-After` when generation is saturated.
+  providers can. Infrastructure scaling is therefore measured with the simulated LLM, and the
+  real-LLM latency comes from the paced evaluation run (1 user).
+* The system handles the limit instead of failing. A per-minute 429 is retried within the
+  request, honouring `Retry-After` (bounded). A daily-quota 429, or a `Retry-After` longer than
+  20 s, is not retried: the circuit breaker opens for the provider-stated period, the API
+  answers at once with `503 + Retry-After`, and `LLMQuotaExhausted` fires.
+  `HighLLMRateLimiting` covers sustained per-minute throttling.
 * Evaluation is paced (`--pace`) and the judge has its own RPM/TPM limiter. Answers are saved
   before judging (`responses.json`), so `run_eval.py --judge-only` can re-score without
   spending generation quota again.
@@ -343,8 +375,19 @@ means in practice:
 python scripts/fault_tests.py            # writes reports/fault_tests.md + .json
 ```
 Scenarios: stopping an embedding replica, stopping a Qdrant node, an unavailable LLM API, an
-invalid document, a duplicate document, a 300-request burst, questions with no relevant
-context, and re-indexing while serving traffic.
+exhausted LLM quota (daily-limit 429), an invalid document, a duplicate document, a
+300-request burst, questions with no relevant context, and re-indexing while serving traffic.
+
+The `llm` and `quota` scenarios drive the simulated LLM, so point generation at it first, and
+switch back afterwards (the `abstain` scenario needs the real LLM to test gate 2):
+```bash
+LLM_PROVIDER=mock LLM_BASE_URL=http://mock-llm:8000/v1 docker compose up -d --no-build generation
+python scripts/fault_tests.py --only embedding,qdrant,llm,quota,overload,ingest_online
+docker compose up -d --no-build generation       # back to the provider in .env
+python scripts/fault_tests.py --only abstain,invalid,duplicate
+```
+Results of the last run: `reports/fault_tests.md` (summary) and `reports/fault_tests.json`
+(status codes, latencies, log lines). Analysis: [REPORT §7](docs/REPORT.md#7-fault-tolerance).
 
 ## 9. Repository layout
 ```

@@ -233,7 +233,8 @@ async def _answer(req: QueryRequest) -> QueryResponse:
         QUERIES.labels("error").inc()
         QUERY_LATENCY.labels("error").observe(time.perf_counter() - t0)
         log.error("generation failed", extra={"error": str(exc), "stage": "generation", "status": exc.status})
-        raise HTTPException(503, "answer generation temporarily unavailable (LLM API), please retry later") from exc
+        raise HTTPException(503, "answer generation temporarily unavailable (LLM API), please retry later",
+                            headers={"Retry-After": exc.retry_after or "5"}) from exc
     t_gen = time.perf_counter()
     timings["generation"] = (t_gen - t_ret) * 1000
     timings["llm"] = gen.get("latency_ms", 0.0)

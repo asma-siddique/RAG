@@ -24,10 +24,11 @@ RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
 class UpstreamError(Exception):
-    def __init__(self, target: str, message: str, status: int | None = None) -> None:
+    def __init__(self, target: str, message: str, status: int | None = None, retry_after: str | None = None) -> None:
         super().__init__(f"{target}: {message}")
         self.target = target
         self.status = status
+        self.retry_after = retry_after   # upstream's Retry-After, to pass on to the client
 
 
 class ServiceClient:
@@ -62,6 +63,7 @@ class ServiceClient:
         headers = {"X-Request-ID": request_id_var.get()}
         last_error: str = "unknown error"
         last_status: int | None = None
+        retry_after: str | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 resp = await self._client.request(
@@ -72,12 +74,13 @@ class ServiceClient:
                     return resp.json()
                 last_status = resp.status_code
                 last_error = f"HTTP {resp.status_code}: {resp.text[:300]}"
+                retry_after = resp.headers.get("retry-after")
                 if resp.status_code not in RETRYABLE_STATUS:
                     UPSTREAM_CALLS.labels(SERVICE_NAME, self.target, "client_error").inc()
                     raise UpstreamError(self.target, last_error, resp.status_code)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                last_status = None
+                last_status, retry_after = None, None
             if attempt < self.max_retries:
                 UPSTREAM_RETRIES.labels(SERVICE_NAME, self.target).inc()
                 delay = self.backoff_base * (2 ** attempt) * (0.5 + random.random())
@@ -87,4 +90,5 @@ class ServiceClient:
                 )
                 await asyncio.sleep(delay)
         UPSTREAM_CALLS.labels(SERVICE_NAME, self.target, "error").inc()
-        raise UpstreamError(self.target, f"failed after {self.max_retries + 1} attempts: {last_error}", last_status)
+        raise UpstreamError(self.target, f"failed after {self.max_retries + 1} attempts: {last_error}", last_status,
+                            retry_after)

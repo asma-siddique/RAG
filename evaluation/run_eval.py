@@ -103,6 +103,9 @@ async def main() -> None:
     ap.add_argument("--no-judge", action="store_true", help="skip LLM judge (retrieval/abstention/latency only)")
     ap.add_argument("--judge-only", action="store_true",
                     help="re-score the saved answers of --config without querying the system again")
+    ap.add_argument("--cache-only", action="store_true",
+                    help="with --judge-only: use only verdicts already in the judge cache (no API calls); "
+                         "unjudged questions are counted in judge_errors")
     ap.add_argument("--judge-model", default=os.getenv("JUDGE_MODEL", "openai/gpt-oss-120b"))
     ap.add_argument("--judge-base-url", default=os.getenv("JUDGE_BASE_URL", "https://api.groq.com/openai/v1"))
     ap.add_argument("--judge-rpm", type=int, default=int(os.getenv("JUDGE_RPM", "25")))
@@ -146,7 +149,8 @@ async def main() -> None:
     # ---- 2. judge
     judge = None
     if not args.no_judge:
-        judge = Judge(args.judge_base_url, read_secret(), args.judge_model, args.judge_rpm, args.judge_tpm, args.embed_url)
+        judge = Judge(args.judge_base_url, read_secret(), args.judge_model, args.judge_rpm, args.judge_tpm, args.embed_url,
+                      cache_only=args.cache_only)
     jsem = asyncio.Semaphore(args.workers)
 
     async def evaluate(item: dict, resp: dict) -> dict:
@@ -256,6 +260,8 @@ def summarise(records: list[dict], args, params: dict, wall: float) -> dict:
         "cost_usd_total": round(sum(r.get("cost_usd") or 0 for r in ok), 6),
         "by_category": by_cat,
         "judge_errors": sum(1 for r in ok if "judge_error" in r),
+        "n_judged": sum(1 for r in ans if r.get("answer_correctness") is not None),
+        "n_answerable": len(ans),
     }
 
 

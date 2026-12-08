@@ -32,6 +32,8 @@ cfg = {
     "error_rate": env_float("MOCK_ERROR_RATE", 0.0),
     "rate_limit_rate": env_float("MOCK_429_RATE", 0.0),
     "down": False,
+    "quota_exhausted": False,
+    "quota_retry_after": 25.0,
 }
 
 
@@ -41,6 +43,8 @@ class AdminConfig(BaseModel):
     error_rate: float | None = None
     rate_limit_rate: float | None = None
     down: bool | None = None
+    quota_exhausted: bool | None = None
+    quota_retry_after: float | None = None
 
 
 @app.post("/admin/config")
@@ -56,6 +60,10 @@ async def chat(body: dict) -> JSONResponse:
     if cfg["down"]:
         await asyncio.sleep(0.05)
         return JSONResponse({"error": {"message": "service unavailable (simulated)"}}, status_code=503)
+    if cfg["quota_exhausted"]:   # same shape as Groq's daily-quota 429
+        return JSONResponse({"error": {"message": "Rate limit reached for model `mock` on tokens per day (TPD): "
+                                                  "Limit 200000, Used 199990 (simulated)", "code": "rate_limit_exceeded"}},
+                            status_code=429, headers={"retry-after": str(int(cfg["quota_retry_after"]))})
     r = random.random()
     if r < cfg["rate_limit_rate"]:
         return JSONResponse({"error": {"message": "rate limit (simulated)"}}, status_code=429, headers={"retry-after": "1"})

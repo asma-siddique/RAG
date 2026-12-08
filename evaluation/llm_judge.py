@@ -83,8 +83,10 @@ class RateLimiter:
 
 
 class Judge:
-    def __init__(self, base_url: str, api_key: str, model: str, rpm: int, tpm: int, embed_url: str) -> None:
+    def __init__(self, base_url: str, api_key: str, model: str, rpm: int, tpm: int, embed_url: str,
+                 cache_only: bool = False) -> None:
         self.model = model
+        self.cache_only = cache_only
         self.client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=90,
                                         headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
         self.embed = httpx.AsyncClient(base_url=embed_url.rstrip("/"), timeout=60)
@@ -100,6 +102,8 @@ class Judge:
         cache_file = CACHE_DIR / f"{key}.json"
         if cache_file.exists():
             return json.loads(cache_file.read_text(encoding="utf-8"))
+        if self.cache_only:
+            raise RuntimeError("not judged yet (cache-only run)")
         # Reasoning models (gpt-oss) spend hidden reasoning tokens out of max_tokens: with "medium"
         # effort a 5-passage case can exhaust the budget mid-JSON. "low" + a generous cap keeps
         # the verdict complete; the estimate below keeps the limiter honest about real usage.
@@ -110,13 +114,15 @@ class Judge:
             payload["reasoning_effort"] = os.getenv("JUDGE_REASONING_EFFORT", "low")
         est_tokens = len(prompt) // 4 + 1300
         last = ""
-        for attempt in range(6):
+        attempt, deadline = 0, time.monotonic() + float(os.getenv("JUDGE_MAX_WAIT_S", 36 * 3600))
+        while attempt < 6:
             await self.limiter.acquire(est_tokens)
             try:
                 r = await self.client.post("/chat/completions", json=payload)
             except httpx.HTTPError as exc:
                 last = repr(exc)
                 await asyncio.sleep(2 ** attempt)
+                attempt += 1
                 continue
             if r.status_code == 200:
                 content = r.json()["choices"][0]["message"].get("content") or ""
@@ -126,6 +132,7 @@ class Judge:
                     m = re.search(r"\{.*\}", content, re.S)
                     if not m:
                         last = "unparseable judge output"
+                        attempt += 1
                         continue
                     data = json.loads(m.group(0))
                 cache_file.write_text(json.dumps(data), encoding="utf-8")
@@ -133,7 +140,15 @@ class Judge:
             last = f"HTTP {r.status_code} {r.text[:200]}"
             if r.status_code in (429, 500, 502, 503, 504):
                 retry_after = float(r.headers.get("retry-after", 0) or 0)
-                await asyncio.sleep(max(retry_after, 2 ** attempt) + random.random())
+                wait = max(retry_after, 2 ** attempt) + random.random()
+                if wait > 30:   # quota windows (e.g. tokens/day) can be long: say so instead of going quiet
+                    print(f"  judge: HTTP {r.status_code}, waiting {wait:.0f}s (attempt {attempt + 1}/6): "
+                          f"{re.sub(r'org_[A-Za-z0-9]+', 'org_***', r.text[:160])}", flush=True)
+                await asyncio.sleep(wait)
+                # A 429 is the provider's quota, not a broken request: keep waiting (up to
+                # JUDGE_MAX_WAIT_S) instead of giving up, so long runs survive daily-quota windows.
+                if r.status_code != 429 or time.monotonic() > deadline:
+                    attempt += 1
                 continue
             break
         raise RuntimeError(f"judge call failed: {last}")

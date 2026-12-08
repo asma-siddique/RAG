@@ -219,6 +219,45 @@ def s_llm() -> dict:
             "fast_fail_after_breaker_ms": [r["ms"] for r in results[-3:]], "recovery_status": s}
 
 
+def _mock_config(cfg: dict) -> None:
+    compose("exec", "-T", "mock-llm", "python", "-c",
+            "import urllib.request,json;urllib.request.urlopen(urllib.request.Request('http://localhost:8000/admin/config',"
+            f"data=json.dumps({cfg!r}).encode(),headers={{'Content-Type':'application/json'}}))")
+
+
+def s_quota() -> dict:
+    # Reproduces the incident of 2026-12-08: the provider's daily token quota runs out (429 "tokens per
+    # day", long Retry-After). Retrying inside the request cannot help, so generation must fail fast,
+    # open the breaker for the provider-stated period and pass that Retry-After on to the client.
+    gen_env = compose("exec", "-T", "generation", "printenv", "LLM_BASE_URL")
+    if "mock-llm" not in gen_env:
+        return {"passed": None, "skipped": "generation is not using mock-llm; set LLM_BASE_URL=http://mock-llm:8000/v1"}
+    _mock_config({"quota_exhausted": True, "quota_retry_after": 25})
+    results = []
+    for i in range(5):
+        req = urllib.request.Request(f"{API}/query", method="POST", headers={"Content-Type": "application/json"},
+                                     data=json.dumps({"question": f"{QUESTIONS[i % 4]} (quota {i})",
+                                                      "use_cache": False}).encode())
+        t0 = time.perf_counter()
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                s, ra, detail = r.status, r.headers.get("Retry-After"), "answered"
+        except urllib.error.HTTPError as e:
+            s, ra, detail = e.code, e.headers.get("Retry-After"), e.read().decode()[:150]
+        results.append({"status": s, "ms": round((time.perf_counter() - t0) * 1000), "retry_after": ra,
+                        "detail": detail})
+    _mock_config({"quota_exhausted": False})
+    tripped = recent_logs("generation", "provider quota exhausted", "2m")
+    retries = recent_logs("generation", "LLM call failed, retrying", "1m")
+    time.sleep(27)  # provider-stated wait, then the breaker closes
+    s, b, ms = query(QUESTIONS[0] + " (after quota reset)")
+    fast = all(r["status"] == 503 and r["ms"] < 3000 for r in results)
+    return {"passed": fast and bool(tripped) and s == 200,
+            "expected": "daily-quota 429: no futile retries, fast 503 + Retry-After, recovery after the window",
+            "responses_while_exhausted": results, "breaker_tripped": bool(tripped), "retry_log_lines": len(retries),
+            "recovery_status": s, "recovery_ms": round(ms)}
+
+
 def s_invalid() -> dict:
     workers_before = containers("ingestion-worker")
     s, b = upload(f"corrupt-{uuid.uuid4().hex[:6]}.pdf", b"%PDF-1.4\nthis is not really a pdf\n%%EOF")
@@ -306,7 +345,7 @@ def s_ingest_online() -> dict:
             "reindex_seconds": round(took, 1), "documents_indexed": done, "traffic_during_ingestion": stats}
 
 
-SCENARIOS = {"embedding": s_embedding, "qdrant": s_qdrant, "llm": s_llm, "invalid": s_invalid,
+SCENARIOS = {"embedding": s_embedding, "qdrant": s_qdrant, "llm": s_llm, "quota": s_quota, "invalid": s_invalid,
              "duplicate": s_duplicate, "overload": s_overload, "abstain": s_abstain, "ingest_online": s_ingest_online}
 
 

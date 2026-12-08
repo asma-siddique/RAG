@@ -8,12 +8,22 @@ proceed in parallel.
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 HERE = Path(__file__).parent
+
+
+def _complete(name: str) -> bool:
+    """Answers saved and the generation run had no failed queries (a quota stop is re-run)."""
+    d = HERE / "results" / name
+    try:
+        return (d / "responses.json").exists() and json.loads((d / "summary.json").read_text())["n_errors"] == 0
+    except (OSError, ValueError, KeyError):
+        return False
 
 
 def main() -> None:
@@ -26,7 +36,7 @@ def main() -> None:
     t0 = time.time()
     for name in args.configs:
         saved = HERE / "results" / name / "responses.json"
-        while not saved.exists():
+        while not _complete(name):
             if time.time() - t0 > args.timeout:
                 sys.exit(f"timed out waiting for {saved}")
             time.sleep(15)
@@ -37,6 +47,7 @@ def main() -> None:
         print(f"== judging {name}", flush=True)
         subprocess.run(cmd, check=False)
     subprocess.run([sys.executable, str(HERE / "report.py")], check=False)
+    subprocess.run([sys.executable, str(HERE / "subset_compare.py"), *args.configs], check=False)
 
 
 if __name__ == "__main__":
